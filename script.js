@@ -183,9 +183,10 @@ function applyGlowFocus() {
     });
 }
 
-// Simulates AI with a 2-second delay — used in DEMO_MODE
+// Simulates AI with a natural, slightly varied delay — used in DEMO_MODE
 function callAIDemo(type) {
     return new Promise(function(resolve) {
+        const delay = 900 + Math.floor(Math.random() * 1300); // 0.9s-2.2s, feels less mechanical
         setTimeout(function() {
             if (type === 'scenePartner') {
                 const line = DEMO_RESPONSES.scenePartner[scenePartnerDemoIndex % DEMO_RESPONSES.scenePartner.length];
@@ -194,7 +195,7 @@ function callAIDemo(type) {
             } else {
                 resolve(DEMO_RESPONSES[type]);
             }
-        }, 1200);
+        }, delay);
     });
 }
 
