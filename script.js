@@ -7,9 +7,12 @@
 // CONFIGURATION
 // ============================================================
 
-const API_URL = 'https://api.anthropic.com/v1/messages';
-const MODEL   = 'claude-sonnet-4-6';
-const API_KEY = 'MY_API_KEY_HERE'; // Replace with my key from console.anthropic.com
+// AI requests go through /api/chat (a Vercel serverless function).
+// The Anthropic API key lives in Vercel's environment variables, never in this file.
+const AI_ENDPOINT = '/api/chat';
+
+// Where upgrade requests are sent while payments are handled manually
+const PREMIUM_CONTACT_EMAIL = 'davieskubona512@gmail.com';
 
 // ============================================================
 // DEMO MODE
@@ -28,12 +31,16 @@ const supabaseClient = (window.supabase && SUPABASE_ANON_KEY !== 'PASTE_YOUR_PUB
     ? window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY)
     : null;
 
+// Pages that need Premium access
+const PREMIUM_PAGES = ['ai-scene-partner', 'monologue-mode', 'audition-analyze'];
+
 // ============================================================
 // RESPONSE LIMITS
 // Free users get 3 analyses per day across all 4 tools.
 // Resets at midnight. Set to 0 to disable limits.
 // ============================================================
 const DAILY_LIMIT      = 3;
+const PREMIUM_DAILY_LIMIT = 20;
 const LIMIT_STORAGE_KEY = 'stagemind_usage';
 
 function getUsage() {
@@ -56,16 +63,20 @@ function incrementUsage() {
     localStorage.setItem(LIMIT_STORAGE_KEY, JSON.stringify(usage));
 }
 
+function currentDailyLimit() {
+    return (StageMind.auth && StageMind.auth.isPremium) ? PREMIUM_DAILY_LIMIT : DAILY_LIMIT;
+}
+
 function hasReachedLimit() {
     if (DAILY_LIMIT === 0) return false; // Limits disabled
     if (DEMO_MODE) return false;         // No limits in demo mode
-    return getUsage().count >= DAILY_LIMIT;
+    return getUsage().count >= currentDailyLimit();
 }
 
 function getRemainingUses() {
     if (DAILY_LIMIT === 0) return '∞';
     if (DEMO_MODE) return '∞';
-    return Math.max(0, DAILY_LIMIT - getUsage().count);
+    return Math.max(0, currentDailyLimit() - getUsage().count);
 }
 
 function showLimitMessage(outputIds) {
@@ -82,11 +93,11 @@ function showLimitMessage(outputIds) {
             + '<div style="font-size:2rem; margin-bottom:15px;">🎭</div>'
             + '<h3 style="color:#a855f7; margin:0 0 10px 0;">Daily Limit Reached</h3>'
             + '<p style="color:#b3b3b3; line-height:1.6; margin:0 0 20px 0;">'
-            + 'You have used all ' + DAILY_LIMIT + ' free analyses for today.<br>'
+            + 'You have used all ' + currentDailyLimit() + ' analyses for today.<br>'
             + 'Your limit resets at midnight. Come back tomorrow to continue!'
             + '</p>'
             + '<p style="color:#554477; font-size:0.85rem; margin:0;">'
-            + 'Want unlimited daily analyses? StageMind Premium is coming soon at N$50/month.'
+            + (currentDailyLimit() === DAILY_LIMIT ? 'Premium members get a higher daily limit and the voice tools.' : 'Thanks for being a Premium member.')
             + '</p>'
             + '</div>';
     }
@@ -199,30 +210,36 @@ function callAIDemo(type) {
     });
 }
 
-// Real API call — used when DEMO_MODE = false
-async function callAI(prompt) {
-    const response = await fetch(API_URL, {
+// Real AI call, sent to our own serverless function (/api/chat)
+async function callAI(prompt, opts) {
+    opts = opts || {};
+    const headers = { 'Content-Type': 'application/json' };
+
+    // Premium tools send the signed-in user's token so the server can verify access
+    if (supabaseClient) {
+        try {
+            const { data } = await supabaseClient.auth.getSession();
+            if (data && data.session) headers['Authorization'] = 'Bearer ' + data.session.access_token;
+        } catch (e) { /* continue without a token */ }
+    }
+
+    const response = await fetch(AI_ENDPOINT, {
         method: 'POST',
-        headers: {
-            'Content-Type': 'application/json',
-            'x-api-key': API_KEY,
-            'anthropic-version': '2023-06-01',
-            'anthropic-dangerous-direct-browser-access': 'true'
-        },
+        headers: headers,
         body: JSON.stringify({
-            model: MODEL,
-            max_tokens: 1000,
-            messages: [{ role: 'user', content: prompt }]
+            prompt: prompt,
+            tool: opts.tool || 'general',
+            maxTokens: opts.maxTokens || 1000
         })
     });
 
     if (!response.ok) {
         const err = await response.json().catch(function() { return {}; });
-        throw new Error(err && err.error && err.error.message ? err.error.message : 'API error ' + response.status);
+        throw new Error(err && err.error && err.error.message ? err.error.message : 'AI error ' + response.status);
     }
 
     const data = await response.json();
-    return data.content ? data.content.map(function(b) { return b.text || ''; }).join('\n') : '';
+    return data.text || '';
 }
 
 function parseStructuredResponse(text, headerMap) {
@@ -798,11 +815,20 @@ const StageMind = {
     },
 
     // ----------------------------------------------------------
-    // 7. AI SCENE PARTNER (Premium — voice)
+    // 7. AI SCENE PARTNER (Premium, voice)
     // ----------------------------------------------------------
     scenePartner: {
         recognition: null,
         listening: false,
+        speaking: false,
+        sessionActive: false,
+        manualStop: false,
+        autoListen: true,
+        silentRetries: 0,
+        speechToken: 0,
+        partnerLines: 0,
+        MAX_LINES: 25,
+        voices: [],
         script: '',
         yourCharacter: '',
         history: [], // { speaker: 'you'|'partner', text }
@@ -811,6 +837,17 @@ const StageMind = {
         getSpeechRecognition() {
             const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
             return SR ? new SR() : null;
+        },
+
+        supportsVoiceInput() {
+            return !!(window.SpeechRecognition || window.webkitSpeechRecognition);
+        },
+
+        setStatus(text, live) {
+            const el = document.getElementById('partner-mic-status');
+            if (!el) return;
+            el.innerText = text;
+            el.classList.toggle('live', !!live);
         },
 
         init() {
@@ -833,18 +870,95 @@ const StageMind = {
             if (endBtn) endBtn.addEventListener('click', function() {
                 StageMind.scenePartner.endSession();
             });
+
+            const typedForm = document.getElementById('partner-typed-form');
+            if (typedForm) typedForm.addEventListener('submit', function(e) {
+                e.preventDefault();
+                const input = document.getElementById('partner-typed-line');
+                const text = input.value.trim();
+                if (!text) return;
+                input.value = '';
+                StageMind.scenePartner.stopListening(true);
+                StageMind.scenePartner.handleYourLine(text);
+            });
+
+            const handsFree = document.getElementById('partner-handsfree');
+            if (handsFree) handsFree.addEventListener('change', function() {
+                StageMind.scenePartner.autoListen = handsFree.checked;
+            });
+
+            this.loadVoices();
+            if ('speechSynthesis' in window) {
+                window.speechSynthesis.onvoiceschanged = function() { StageMind.scenePartner.loadVoices(); };
+            }
+
+            if (!this.supportsVoiceInput()) {
+                this.autoListen = false;
+                if (micBtn) micBtn.style.opacity = '0.35';
+                if (handsFree && handsFree.parentElement) handsFree.parentElement.style.display = 'none';
+            }
         },
 
+        // ---------- voices ----------
+        loadVoices() {
+            if (!('speechSynthesis' in window)) return;
+            const all = window.speechSynthesis.getVoices().filter(function(v) { return /^en/i.test(v.lang); });
+            this.voices = all;
+            const select = document.getElementById('partner-voice');
+            if (!select || !all.length) return;
+
+            let saved = null;
+            try { saved = localStorage.getItem('stagemind_voice'); } catch (e) {}
+            const best = this.bestVoice(all);
+
+            select.innerHTML = all.map(function(v) {
+                return '<option value="' + v.name + '">' + v.name + ' (' + v.lang + ')</option>';
+            }).join('');
+            select.value = (saved && all.some(function(v) { return v.name === saved; })) ? saved : (best ? best.name : all[0].name);
+            select.onchange = function() {
+                try { localStorage.setItem('stagemind_voice', select.value); } catch (e) {}
+            };
+        },
+
+        // Prefer the most natural-sounding voice the device offers
+        bestVoice(list) {
+            const prefs = [/natural/i, /neural/i, /online/i, /google/i, /samantha|aria|jenny|daniel|karen|moira|serena/i];
+            for (let i = 0; i < prefs.length; i++) {
+                const hit = list.find(function(v) { return prefs[i].test(v.name); });
+                if (hit) return hit;
+            }
+            return list.find(function(v) { return v.default; }) || list[0];
+        },
+
+        selectedVoice() {
+            const select = document.getElementById('partner-voice');
+            if (select && select.value) {
+                const hit = this.voices.find(function(v) { return v.name === select.value; });
+                if (hit) return hit;
+            }
+            return this.voices.length ? this.bestVoice(this.voices) : null;
+        },
+
+        // ---------- session ----------
         beginSession() {
             this.script        = document.getElementById('partner-script').value.trim();
             this.yourCharacter = document.getElementById('partner-your-character').value.trim();
-            this.history        = [];
-            this.startTime       = Date.now();
 
             if (!this.script || !this.yourCharacter) {
                 alert('Please paste a scene and tell StageMind which character you are reading.');
                 return;
             }
+            if (hasReachedLimit()) {
+                alert('You have reached your daily limit. It resets at midnight.');
+                return;
+            }
+            incrementUsage();
+
+            this.history       = [];
+            this.partnerLines  = 0;
+            this.silentRetries = 0;
+            this.sessionActive = true;
+            this.startTime     = Date.now();
 
             document.getElementById('partner-setup').style.display = 'none';
             const session = document.getElementById('partner-session');
@@ -855,6 +969,16 @@ const StageMind = {
             if (nameEl) nameEl.innerText = 'Reading as: ' + this.yourCharacter;
 
             this.renderTranscript();
+
+            if (this.supportsVoiceInput()) {
+                this.setStatus(this.autoListen ? 'Starting microphone...' : 'Tap to speak your line');
+                if (this.autoListen) {
+                    const self = this;
+                    setTimeout(function() { self.startListening(); }, 500);
+                }
+            } else {
+                this.setStatus('Type your line below');
+            }
         },
 
         renderTranscript() {
@@ -863,91 +987,182 @@ const StageMind = {
             box.innerHTML = this.history.map(function(turn) {
                 const cls   = turn.speaker === 'you' ? 'you' : 'partner';
                 const label = turn.speaker === 'you' ? 'You' : 'Scene Partner';
-                return '<div class="chat-bubble ' + cls + '"><span class="chat-label">' + label + '</span>' + turn.text + '</div>';
-            }).join('') || '<div style="color:#554477; text-align:center; padding:20px;">Tap the mic and say your first line to begin.</div>';
+                const safe  = turn.text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+                return '<div class="chat-bubble ' + cls + '"><span class="chat-label">' + label + '</span>' + safe + '</div>';
+            }).join('') || '<div style="color:#554477; text-align:center; padding:20px;">Say your first line to begin.</div>';
             box.scrollTop = box.scrollHeight;
         },
 
+        // ---------- listening ----------
         toggleListening() {
-            if (this.listening) { this.stopListening(); return; }
+            if (this.listening) { this.stopListening(true); return; }
+            this.startListening();
+        },
+
+        startListening() {
+            if (this.listening || this.speaking || !this.sessionActive) return;
 
             const recog = this.getSpeechRecognition();
             if (!recog) {
-                alert('Voice recognition is not supported in this browser. Try Chrome on desktop or Android.');
+                this.setStatus('Voice input is not supported here. Type your line below.');
                 return;
             }
             this.recognition = recog;
+            this.manualStop = false;
             recog.lang = 'en-US';
             recog.interimResults = false;
             recog.maxAlternatives = 1;
 
             const self = this;
-            recog.onresult = function(event) {
-                const said = event.results[0][0].transcript;
-                self.handleYourLine(said);
-            };
-            recog.onerror = function() { self.stopListening(); };
-            recog.onend = function() { self.stopListening(); };
+            let gotResult = false;
 
-            recog.start();
-            this.listening = true;
-            this.setMicUI(true);
+            recog.onresult = function(event) {
+                gotResult = true;
+                self.silentRetries = 0;
+                self.handleYourLine(event.results[0][0].transcript);
+            };
+            recog.onerror = function(event) {
+                if (event.error === 'not-allowed' || event.error === 'service-not-allowed') {
+                    self.autoListen = false;
+                    self.setStatus('Microphone is blocked. Allow it in your browser, or type your line below.');
+                }
+            };
+            recog.onend = function() {
+                self.listening = false;
+                self.setMicUI(false);
+                if (!gotResult && self.autoListen && self.sessionActive && !self.speaking && !self.manualStop && self.silentRetries < 2) {
+                    self.silentRetries++;
+                    setTimeout(function() { self.startListening(); }, 300);
+                } else if (!gotResult && self.sessionActive && !self.speaking) {
+                    self.setStatus('Tap the mic to speak your line');
+                }
+            };
+
+            try {
+                recog.start();
+                this.listening = true;
+                this.setMicUI(true);
+            } catch (e) {
+                this.listening = false;
+            }
         },
 
-        stopListening() {
-            if (this.recognition) { try { this.recognition.stop(); } catch(e) {} }
+        stopListening(manual) {
+            this.manualStop = !!manual;
+            if (this.recognition) { try { this.recognition.stop(); } catch (e) {} }
             this.listening = false;
             this.setMicUI(false);
         },
 
         setMicUI(isListening) {
-            const micBtn  = document.getElementById('partner-mic-btn');
-            const status  = document.getElementById('partner-mic-status');
-            const wave    = document.getElementById('partner-waveform');
+            const micBtn = document.getElementById('partner-mic-btn');
+            const wave   = document.getElementById('partner-waveform');
             if (micBtn) micBtn.classList.toggle('recording', isListening);
-            if (status) { status.innerText = isListening ? 'Listening...' : 'Tap to speak your line'; status.classList.toggle('live', isListening); }
             if (wave)   wave.classList.toggle('idle', !isListening);
+            if (isListening) this.setStatus('Listening...', true);
         },
 
+        // ---------- the exchange ----------
         async handleYourLine(text) {
+            if (!this.sessionActive) return;
+
+            // Cancel anything still being spoken, and ignore its finish events
+            this.speechToken++;
+            this.speaking = false;
+            if ('speechSynthesis' in window) window.speechSynthesis.cancel();
+
             this.history.push({ speaker: 'you', text: text });
             this.renderTranscript();
 
-            const status = document.getElementById('partner-mic-status');
-            if (status) status.innerText = 'Scene partner is responding...';
+            if (this.partnerLines >= this.MAX_LINES) {
+                this.setStatus('That is a full rehearsal. Tap End Rehearsal to log it.');
+                return;
+            }
+
+            this.setStatus('Scene partner is thinking...');
 
             try {
                 let reply;
                 if (DEMO_MODE) {
                     reply = await callAIDemo('scenePartner');
                 } else {
-                    const context = this.history.map(function(t) {
-                        return (t.speaker === 'you' ? this.yourCharacter : 'Scene Partner') + ': ' + t.text;
-                    }, this).join('\n');
-                    const prompt = 'You are improvising as the OTHER character(s) opposite an actor rehearsing this scene. Stay strictly in character, respond with only the next spoken line (no stage directions, no labels, no quotation marks), keep it natural and under 40 words.\n\nFULL SCENE FOR CONTEXT:\n' + this.script + '\n\nThe human actor is reading the role of: ' + this.yourCharacter + '\n\nCONVERSATION SO FAR:\n' + context + '\n\nRespond now as the scene partner:';
-                    reply = await callAI(prompt);
+                    const self = this;
+                    const context = this.history.slice(-12).map(function(t) {
+                        return (t.speaker === 'you' ? self.yourCharacter : 'Partner') + ': ' + t.text;
+                    }).join('\n');
+                    const prompt =
+                        'You are an actor playing the OTHER character in a scene, opposite a human actor who is rehearsing.\n\n' +
+                        'Rules:\n' +
+                        '- Reply with ONLY your character\'s next spoken line. No labels, no stage directions, no quotation marks.\n' +
+                        '- One or two short sentences, under 30 words total.\n' +
+                        '- Sound like a real person talking: contractions, interruptions, trailing off, a reaction before the point when it fits.\n' +
+                        '- React to what the actor actually just said and stay in the emotional temperature of the scene.\n' +
+                        '- Never mention that this is a rehearsal or that you are an AI.\n\n' +
+                        'FULL SCENE FOR CONTEXT:\n' + this.script + '\n\n' +
+                        'The human actor is playing: ' + this.yourCharacter + '\n\n' +
+                        'CONVERSATION SO FAR:\n' + context + '\n\n' +
+                        'Your next line:';
+                    reply = await callAI(prompt, { tool: 'scenePartner', maxTokens: 150 });
                 }
-                this.history.push({ speaker: 'partner', text: reply.trim() });
+
+                reply = reply.trim().replace(/^["'\u201C\u2018]+|["'\u201D\u2019]+$/g, '');
+                this.history.push({ speaker: 'partner', text: reply });
+                this.partnerLines++;
                 this.renderTranscript();
                 this.speak(reply);
             } catch (err) {
                 console.error('Scene Partner error:', err);
-                this.history.push({ speaker: 'partner', text: 'Something went wrong reaching the AI scene partner: ' + err.message });
+                this.history.push({ speaker: 'partner', text: 'I lost the connection for a second. Say that again?' });
                 this.renderTranscript();
-            } finally {
-                if (status) status.innerText = 'Tap to speak your line';
+                this.setStatus(err.message && /premium/i.test(err.message) ? 'Premium access is required.' : 'Something went wrong. Try your line again.');
+                if (this.autoListen) this.afterSpeech();
             }
         },
 
         speak(text) {
-            if (!('speechSynthesis' in window)) return;
+            if (!('speechSynthesis' in window) || typeof SpeechSynthesisUtterance === 'undefined') { this.afterSpeech(); return; }
+
+            window.speechSynthesis.cancel();
+            const token = ++this.speechToken;
             const utter = new SpeechSynthesisUtterance(text);
-            utter.rate = 1;
+            const voice = this.selectedVoice();
+            if (voice) { utter.voice = voice; utter.lang = voice.lang; }
+            utter.rate  = 1.02;
+            utter.pitch = 1;
+
+            const self = this;
+            utter.onstart = function() {
+                if (token !== self.speechToken) return;
+                self.speaking = true;
+                self.setStatus('Scene partner is speaking...');
+            };
+            const finish = function() {
+                if (token !== self.speechToken) return;
+                self.speaking = false;
+                self.afterSpeech();
+            };
+            utter.onend = finish;
+            utter.onerror = finish;
             window.speechSynthesis.speak(utter);
         },
 
+        // After the partner finishes, hand the floor back to the actor
+        afterSpeech() {
+            if (!this.sessionActive) return;
+            if (this.autoListen && this.supportsVoiceInput()) {
+                this.silentRetries = 0;
+                const self = this;
+                setTimeout(function() { self.startListening(); }, 250);
+            } else {
+                this.setStatus(this.supportsVoiceInput() ? 'Tap the mic to speak your line' : 'Type your line below');
+            }
+        },
+
         endSession() {
-            this.stopListening();
+            this.sessionActive = false;
+            this.speechToken++;
+            this.stopListening(true);
+            if ('speechSynthesis' in window) window.speechSynthesis.cancel();
             const mins = this.startTime ? Math.max(1, Math.round((Date.now() - this.startTime) / 60000)) : 0;
             StageMind.trackProgress.autoLog('AI Scene Partner Rehearsal', 'AI Scene Partner');
             document.getElementById('partner-session').style.display = 'none';
@@ -1050,7 +1265,7 @@ const StageMind = {
                     sections = await callAIDemo('monologueMode');
                 } else {
                     const prompt = 'You are a supportive acting coach giving verbal feedback right after a live monologue take. Below is a speech-to-text transcript of what the actor actually said aloud' + (referenceText ? ', alongside the monologue text they intended to perform' : '') + '. Use EXACTLY these four section headers on their own lines:\n\nACCURACY\nVOCAL DELIVERY\nEMOTIONAL COMMITMENT\nNEXT STEPS\n\nWrite as if speaking directly and warmly to the actor, 2-4 sentences each, conversational not clinical.\n\n' + (referenceText ? 'INTENDED MONOLOGUE TEXT:\n' + referenceText + '\n\n' : '') + 'WHAT THE ACTOR ACTUALLY SAID (transcribed):\n' + this.liveTranscript;
-                    const text = await callAI(prompt);
+                    const text = await callAI(prompt, { tool: 'monologueMode' });
                     sections = parseStructuredResponse(text, {
                         'ACCURACY':               'accuracy',
                         'VOCAL DELIVERY':         'vocalDelivery',
@@ -1140,7 +1355,7 @@ const StageMind = {
                     sections = await callAIDemo('auditionPre');
                 } else {
                     const prompt = 'You are an audition coach preparing an actor minutes before they go into the room. Use EXACTLY these four section headers on their own lines:\n\nFOCUS AREAS\nROOM STRATEGY\nRED FLAGS TO AVOID\nCONFIDENCE ANCHOR\n\nWrite 2-4 sentences under each, direct and practical.\n\nROLE / CHARACTER:\n' + role + '\n\nSIDES / SCENE:\n' + sides;
-                    const text = await callAI(prompt);
+                    const text = await callAI(prompt, { tool: 'auditionPre' });
                     sections = parseStructuredResponse(text, {
                         'FOCUS AREAS':          'focusAreas',
                         'ROOM STRATEGY':        'roomStrategy',
@@ -1179,7 +1394,7 @@ const StageMind = {
                     sections = await callAIDemo('auditionPost');
                 } else {
                     const prompt = 'You are an audition coach helping an actor reflect right after leaving the room. Use EXACTLY these four section headers on their own lines:\n\nWHAT WORKED\nWHAT TO IMPROVE\nCALLBACK READ\nACTION ITEMS\n\nWrite 2-4 sentences under each, honest and encouraging, not empty positivity.\n\nACTOR SELF-RATING (1-5): ' + rating + '\n\nACTOR ACCOUNT OF THE AUDITION:\n' + summary;
-                    const text = await callAI(prompt);
+                    const text = await callAI(prompt, { tool: 'auditionPost' });
                     sections = parseStructuredResponse(text, {
                         'WHAT WORKED':        'whatWorked',
                         'WHAT TO IMPROVE':    'whatToImprove',
@@ -1210,7 +1425,8 @@ const StageMind = {
 
         async init() {
             this.injectModal();
-            await this.refreshSession();
+            this.injectUpgradeModal();
+            try { await this.refreshSession(); } catch (e) { console.error('Session check failed:', e); }
 
             if (supabaseClient) {
                 supabaseClient.auth.onAuthStateChange((event, session) => {
@@ -1231,30 +1447,111 @@ const StageMind = {
 
         async checkPremium() {
             if (!supabaseClient || !this.currentUser) { this.isPremium = false; return; }
-            const { data } = await supabaseClient
-                .from('profiles')
-                .select('is_premium')
-                .eq('id', this.currentUser.id)
-                .single();
-            this.isPremium = !!(data && data.is_premium);
+            try {
+                const { data } = await supabaseClient
+                    .from('profiles')
+                    .select('is_premium')
+                    .eq('id', this.currentUser.id)
+                    .single();
+                this.isPremium = !!(data && data.is_premium);
+            } catch (e) {
+                this.isPremium = false;
+            }
         },
 
         updateNavUI() {
             const link = document.getElementById('subscribe-link');
             const accountBox = document.getElementById('user-account');
             const emailLabel = document.getElementById('user-email');
+            const premium = !!(this.currentUser && this.isPremium);
+
+            // Lock icons disappear once Premium is active
+            document.querySelectorAll('.nav-lock').forEach(function(el) {
+                el.style.display = premium ? 'none' : '';
+            });
 
             if (accountBox) accountBox.style.display = this.currentUser ? 'block' : 'none';
             if (emailLabel && this.currentUser) emailLabel.innerText = this.currentUser.email;
 
             if (!link) return;
-            if (this.currentUser) {
-                link.style.display = 'none';
-            } else {
-                link.style.display = '';
-                link.innerText = '✦ Sign In / Sign Up';
+            link.style.display = '';
+            link.style.cursor = '';
+            if (!this.currentUser) {
+                link.textContent = '✦ Sign In / Sign Up';
                 link.onclick = function(e) { StageMind.auth.openModal(e); };
+            } else if (premium) {
+                link.textContent = '✦ Premium Active';
+                link.style.cursor = 'default';
+                link.onclick = function(e) { e.preventDefault(); };
+            } else {
+                link.textContent = '✦ Get Premium Access';
+                link.onclick = function(e) { StageMind.auth.openUpgradeModal(e); };
             }
+        },
+
+        injectUpgradeModal() {
+            if (document.getElementById('upgrade-modal')) return;
+            const wrap = document.createElement('div');
+            wrap.innerHTML =
+                '<div id="upgrade-modal" style="display:none; position:fixed; inset:0; background:rgba(6,3,12,0.85); z-index:9999; align-items:center; justify-content:center; padding:20px;">' +
+                    '<div style="background:#110c1c; border:1px solid rgba(168,85,247,0.3); border-radius:16px; padding:30px; width:100%; max-width:420px; box-sizing:border-box; text-align:center;">' +
+                        '<h3 style="margin:0 0 6px 0;">StageMind Premium</h3>' +
+                        '<div style="color:#00ffcc; font-weight:700; margin-bottom:16px;">N$50 / month</div>' +
+                        '<p style="color:#b3b3b3; line-height:1.6; margin:0 0 12px 0; font-size:0.95rem;">Unlocks AI Scene Partner, Monologue Mode and Audition Analyze, with a higher daily limit.</p>' +
+                        '<p style="color:#888aa0; line-height:1.6; margin:0 0 20px 0; font-size:0.88rem;">Payment is arranged directly for now. Send a request and you will get the details by email. Your account is switched to Premium once payment is confirmed.</p>' +
+                        '<div style="display:flex; flex-direction:column; gap:10px;">' +
+                            '<a id="upgrade-mail-link" href="#" class="btn-start" style="text-decoration:none; border-radius:50px; padding:12px;">Request Premium Access</a>' +
+                            '<button type="button" class="tab-btn" id="upgrade-close-btn">Close</button>' +
+                        '</div>' +
+                    '</div>' +
+                '</div>';
+            document.body.appendChild(wrap.firstChild);
+            document.getElementById('upgrade-close-btn').addEventListener('click', function() { StageMind.auth.closeUpgradeModal(); });
+        },
+
+        openUpgradeModal(e) {
+            if (e) e.preventDefault();
+            const modal = document.getElementById('upgrade-modal');
+            if (!modal) return;
+            const email   = this.currentUser ? this.currentUser.email : '';
+            const subject = encodeURIComponent('StageMind Premium access request');
+            const body    = encodeURIComponent('Hi Davies,\n\nI would like to get StageMind Premium.\n\nMy account email: ' + email + '\n\nThanks!');
+            document.getElementById('upgrade-mail-link').href = 'mailto:' + PREMIUM_CONTACT_EMAIL + '?subject=' + subject + '&body=' + body;
+            modal.style.display = 'flex';
+        },
+
+        closeUpgradeModal() {
+            const modal = document.getElementById('upgrade-modal');
+            if (modal) modal.style.display = 'none';
+        },
+
+        // ---------- premium page gate ----------
+        isPremiumPage() {
+            const path = window.location.pathname;
+            return PREMIUM_PAGES.some(function(p) { return path.includes(p); });
+        },
+
+        showGateChecking() {
+            if (document.getElementById('premium-gate')) return;
+            const gate = document.createElement('div');
+            gate.id = 'premium-gate';
+            gate.className = 'premium-gate';
+            gate.innerHTML = '<i class="fa-solid fa-lock premium-gate-icon"></i><p style="margin:0;">Checking your access...</p>';
+            document.body.appendChild(gate);
+        },
+
+        resolveGate() {
+            const gate = document.getElementById('premium-gate');
+            if (!gate) return;
+            if (this.currentUser && this.isPremium) { gate.remove(); return; }
+
+            const loggedIn = !!this.currentUser;
+            gate.innerHTML =
+                '<i class="fa-solid fa-lock premium-gate-icon"></i>' +
+                '<h2>Premium Tool</h2>' +
+                '<p>' + (loggedIn ? 'Your account does not have Premium access yet.' : 'Sign in to continue. Premium tools need an account.') + '</p>' +
+                '<button type="button" class="btn-start" style="border-radius:50px; padding:12px 30px;" onclick="StageMind.auth.' + (loggedIn ? 'openUpgradeModal()' : 'openModal()') + '">' +
+                (loggedIn ? 'Get Premium Access' : 'Sign In / Sign Up') + '</button>';
         },
 
         injectModal() {
@@ -1344,9 +1641,7 @@ const StageMind = {
     // ----------------------------------------------------------
     // PAGE ROUTER
     // ----------------------------------------------------------
-    async router() {
-        await this.auth.init();
-
+    router() {
         const path = window.location.pathname;
         if (path.includes('character-builder'))     this.characterBuilder.init();
         if (path.includes('script-breakdown'))      this.scriptBreakdown.init();
@@ -1355,9 +1650,17 @@ const StageMind = {
         if (path.includes('free-scripts'))          this.freeLibrary.init('scripts');
         if (path.includes('free-monologues'))       this.freeLibrary.init('monologues');
         if (path.includes('track-progress'))        this.trackProgress.init();
-        if (path.includes('ai-scene-partner'))       this.scenePartner.init();
-        if (path.includes('monologue-mode'))         this.monologueMode.init();
-        if (path.includes('audition-analyze'))       this.auditionAnalyze.init();
+        if (path.includes('ai-scene-partner'))      this.scenePartner.init();
+        if (path.includes('monologue-mode'))        this.monologueMode.init();
+        if (path.includes('audition-analyze'))      this.auditionAnalyze.init();
+
+        // Accounts: runs alongside the tools. If Supabase is slow or paused, give up after 6 seconds.
+        const auth = this.auth;
+        if (auth.isPremiumPage()) auth.showGateChecking();
+        const timeout = new Promise(function(resolve) { setTimeout(resolve, 6000); });
+        Promise.race([auth.init(), timeout])
+            .catch(function(e) { console.error(e); })
+            .then(function() { auth.updateNavUI(); if (auth.isPremiumPage()) auth.resolveGate(); });
     }
 };
 
