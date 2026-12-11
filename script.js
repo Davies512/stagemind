@@ -19,7 +19,7 @@ const PREMIUM_CONTACT_EMAIL = 'davieskubona512@gmail.com';
 // Set to true for presentations without an API key.
 // Set to false once you have a real API key and credits.
 // ============================================================
-const DEMO_MODE = true;
+const DEMO_MODE = false;
 
 // ============================================================
 // SUPABASE (accounts + premium subscription status)
