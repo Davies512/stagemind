@@ -256,7 +256,7 @@ function parseStructuredResponse(text, headerMap) {
     let currentKey = null;
     text.split('\n').forEach(function(rawLine) {
         const line   = rawLine.trim();
-        const upper  = line.toUpperCase().replace(/[^A-Z\s&]/g, '').trim();
+        const upper  = line.toUpperCase().replace(/[^A-Z\s]/g, '').trim();
         const matched = Object.keys(headerMap).find(function(h) { return upper === h; });
         if (matched) {
             currentKey = headerMap[matched];
