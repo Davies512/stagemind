@@ -14,7 +14,7 @@ const AI_ENDPOINT = '/api/chat';
 // PAYMENTS (Pocketsflow)
 // Keep PAYMENTS_LIVE false until your payout account is added and approved.
 // Then change it to true. Premium is still switched on manually in Supabase.
-const PAYMENTS_LIVE = false;
+const PAYMENTS_LIVE =true;
 const CHECKOUT_URL = 'https://davieskubona.pocketsflow.com/checkout?productId=6b1c2e491fa36970b870a0da';
 const PREMIUM_PRICE = 'N$50 (US$2.87)';
 
