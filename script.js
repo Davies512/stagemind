@@ -16,7 +16,7 @@ const AI_ENDPOINT = '/api/chat';
 // Then change it to true. Premium is still switched on manually in Supabase.
 const PAYMENTS_LIVE = false;
 const CHECKOUT_URL = 'https://davieskubona.pocketsflow.com/checkout?productId=6b1c2e491fa36970b870a0da';
-const PREMIUM_PRICE = 'US$5';
+const PREMIUM_PRICE = 'N$50 (US$2.87)';
 
 // Where upgrade requests and payment questions are sent
 const PREMIUM_CONTACT_EMAIL = 'davieskubona512@gmail.com';
