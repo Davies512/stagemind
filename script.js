@@ -11,7 +11,14 @@
 // The Anthropic API key lives in Vercel's environment variables, never in this file.
 const AI_ENDPOINT = '/api/chat';
 
-// Where upgrade requests are sent while payments are handled manually
+// PAYMENTS (Pocketsflow)
+// Keep PAYMENTS_LIVE false until your payout account is added and approved.
+// Then change it to true. Premium is still switched on manually in Supabase.
+const PAYMENTS_LIVE = false;
+const CHECKOUT_URL = 'https://davieskubona.pocketsflow.com/checkout?productId=6b1c2e491fa36970b870a0da';
+const PREMIUM_PRICE = 'US$5';
+
+// Where upgrade requests and payment questions are sent
 const PREMIUM_CONTACT_EMAIL = 'davieskubona512@gmail.com';
 
 // ============================================================
@@ -1496,11 +1503,16 @@ const StageMind = {
                 '<div id="upgrade-modal" style="display:none; position:fixed; inset:0; background:rgba(6,3,12,0.85); z-index:9999; align-items:center; justify-content:center; padding:20px;">' +
                     '<div style="background:#110c1c; border:1px solid rgba(168,85,247,0.3); border-radius:16px; padding:30px; width:100%; max-width:420px; box-sizing:border-box; text-align:center;">' +
                         '<h3 style="margin:0 0 6px 0;">StageMind Premium</h3>' +
-                        '<div style="color:#00ffcc; font-weight:700; margin-bottom:16px;">N$50 / month</div>' +
+                        '<div style="color:#00ffcc; font-weight:700; margin-bottom:16px;">' + PREMIUM_PRICE + '</div>' +
                         '<p style="color:#b3b3b3; line-height:1.6; margin:0 0 12px 0; font-size:0.95rem;">Unlocks AI Scene Partner, Monologue Mode and Audition Analyze, with a higher daily limit.</p>' +
-                        '<p style="color:#888aa0; line-height:1.6; margin:0 0 20px 0; font-size:0.88rem;">Payment is arranged directly for now. Send a request and you will get the details by email. Your account is switched to Premium once payment is confirmed.</p>' +
+                        '<p style="color:#888aa0; line-height:1.6; margin:0 0 20px 0; font-size:0.88rem;">' + (PAYMENTS_LIVE
+                            ? 'Pay with the same email as your StageMind account. Premium is switched on after we confirm your payment.'
+                            : 'Online payment is coming soon. Send a request and you will get the details by email.') + '</p>' +
                         '<div style="display:flex; flex-direction:column; gap:10px;">' +
-                            '<a id="upgrade-mail-link" href="#" class="btn-start" style="text-decoration:none; border-radius:50px; padding:12px;">Request Premium Access</a>' +
+                            (PAYMENTS_LIVE
+                                ? '<a href="' + CHECKOUT_URL + '" target="_blank" rel="noopener" class="btn-start" style="text-decoration:none; border-radius:50px; padding:12px;">Pay for Premium</a>'
+                                : '') +
+                            '<a id="upgrade-mail-link" href="#" class="' + (PAYMENTS_LIVE ? 'tab-btn' : 'btn-start') + '" style="text-decoration:none; border-radius:50px; padding:12px;">' + (PAYMENTS_LIVE ? 'Already paid? Email us' : 'Request Premium Access') + '</a>' +
                             '<button type="button" class="tab-btn" id="upgrade-close-btn">Close</button>' +
                         '</div>' +
                     '</div>' +
