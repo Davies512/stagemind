@@ -839,6 +839,11 @@ const StageMind = {
         script: '',
         yourCharacter: '',
         history: [], // { speaker: 'you'|'partner', text }
+        lines: [],          // the script's dialogue: { name, text }
+        cursor: 0,          // next script line
+        scripted: false,    // true = partner reads straight from the script
+        heard: '',          // part of a long line already spoken
+        partnerGender: 'female',
         startTime: null,
 
         getSpeechRecognition() {
@@ -894,6 +899,17 @@ const StageMind = {
                 StageMind.scenePartner.autoListen = handsFree.checked;
             });
 
+            // Partner voice choice, added above the Start button
+            const startBtn = form.querySelector('button[type="submit"]');
+            if (startBtn && !document.getElementById('partner-gender')) {
+                const wrap = document.createElement('label');
+                wrap.style.cssText = 'display:flex; flex-direction:column; gap:5px; font-size:0.85rem; color:#a855f7; text-transform:uppercase; font-weight:600;';
+                wrap.innerHTML = "Your Partner's Voice" +
+                    '<select id="partner-gender" style="background:rgba(6,3,12,0.8); border:1px solid rgba(168,85,247,0.3); border-radius:8px; padding:12px; color:white;">' +
+                    '<option value="female">Female</option><option value="male">Male</option></select>';
+                form.insertBefore(wrap, startBtn);
+            }
+
             this.loadVoices();
             if ('speechSynthesis' in window) {
                 window.speechSynthesis.onvoiceschanged = function() { StageMind.scenePartner.loadVoices(); };
@@ -937,6 +953,13 @@ const StageMind = {
             return list.find(function(v) { return v.default; }) || list[0];
         },
 
+        voiceGender(v) {
+            const n = v.name.toLowerCase();
+            if (/female|samantha|aria|jenny|karen|moira|serena|zira|susan|victoria|tessa|fiona/.test(n)) return 'female';
+            if (/\bmale\b|daniel|david|mark|alex|fred|george|guy|ryan|thomas/.test(n)) return 'male';
+            return '';
+        },
+
         selectedVoice() {
             const select = document.getElementById('partner-voice');
             if (select && select.value) {
@@ -944,6 +967,47 @@ const StageMind = {
                 if (hit) return hit;
             }
             return this.voices.length ? this.bestVoice(this.voices) : null;
+        },
+
+        // ---------- reading the script ----------
+        parseScript(script, yourName) {
+            const found = [];
+            let current = null;
+            script.split(/\r?\n/).forEach(function(raw) {
+                const line = raw.trim();
+                if (!line) return;
+                if (/^(\(.*\)|\[.*\]|BLACKOUT|THE END|END|CURTAIN|LIGHTS.*)\.?$/i.test(line)) { current = null; return; }
+                const match = line.match(/^([A-Za-z][A-Za-z .'\-]{0,24}?)\s*(?:\([^)]*\))?\s*:\s*(.*)$/);
+                if (match) {
+                    current = { name: match[1].trim().toUpperCase(), text: match[2] };
+                    found.push(current);
+                } else if (current) {
+                    current.text += ' ' + line; // a long line that wrapped
+                }
+            });
+            // Ignore headings such as "Genre:" that only appear once
+            const count = {};
+            found.forEach(function(l) { count[l.name] = (count[l.name] || 0) + 1; });
+            const you = yourName.toUpperCase();
+            return found.map(function(l) {
+                return { name: l.name, text: l.text.replace(/\([^)]*\)|\[[^\]]*\]/g, '').replace(/\s+/g, ' ').trim() };
+            }).filter(function(l) {
+                return l.text && (count[l.name] > 1 || l.name === you);
+            });
+        },
+
+        // Speak every partner line up to your next one
+        playPartnerLines() {
+            const you = this.yourCharacter.toUpperCase();
+            const spoken = [];
+            while (this.cursor < this.lines.length && this.lines[this.cursor].name !== you) {
+                const text = this.lines[this.cursor++].text;
+                this.history.push({ speaker: 'partner', text: text });
+                spoken.push(text);
+            }
+            this.renderTranscript();
+            if (spoken.length) this.speak(spoken.join(' '));
+            else this.afterSpeech();
         },
 
         // ---------- session ----------
@@ -957,6 +1021,19 @@ const StageMind = {
             }
             if (hasReachedLimit()) {
                 alert('You have reached your daily limit. It resets at midnight.');
+                return;
+            }
+            const gender = document.getElementById('partner-gender');
+            this.partnerGender = gender ? gender.value : 'female';
+            this.lines  = this.parseScript(this.script, this.yourCharacter);
+            this.cursor = 0;
+            this.heard  = '';
+
+            const you = this.yourCharacter.toUpperCase();
+            const names = Array.from(new Set(this.lines.map(function(l) { return l.name; })));
+            this.scripted = names.indexOf(you) !== -1 && names.length > 1;
+            if (!this.scripted && names.length > 1) {
+                alert('I could not find "' + this.yourCharacter + '" in this scene. Characters found: ' + names.join(', '));
                 return;
             }
             incrementUsage();
@@ -977,12 +1054,12 @@ const StageMind = {
 
             this.renderTranscript();
 
-            if (this.supportsVoiceInput()) {
-                this.setStatus(this.autoListen ? 'Starting microphone...' : 'Tap to speak your line');
-                if (this.autoListen) {
-                    const self = this;
-                    setTimeout(function() { self.startListening(); }, 500);
-                }
+            // If your partner speaks first, they start straight away
+            if (this.scripted && this.lines[0].name !== you) {
+                this.playPartnerLines();
+            } else if (this.supportsVoiceInput()) {
+                this.setStatus(this.autoListen ? 'Your line...' : 'Tap to speak your line');
+                if (this.autoListen) this.startListening();
             } else {
                 this.setStatus('Type your line below');
             }
@@ -1017,16 +1094,29 @@ const StageMind = {
             this.recognition = recog;
             this.manualStop = false;
             recog.lang = 'en-US';
-            recog.interimResults = false;
+            recog.interimResults = true;
             recog.maxAlternatives = 1;
 
             const self = this;
             let gotResult = false;
 
+            let pause = null;
             recog.onresult = function(event) {
-                gotResult = true;
-                self.silentRetries = 0;
-                self.handleYourLine(event.results[0][0].transcript);
+                let words = '', final = true;
+                for (let i = 0; i < event.results.length; i++) {
+                    words += event.results[i][0].transcript;
+                    if (!event.results[i].isFinal) final = false;
+                }
+                clearTimeout(pause);
+                const done = function() {
+                    if (gotResult || self.manualStop || !words.trim()) return;
+                    gotResult = true;
+                    self.silentRetries = 0;
+                    self.stopListening(false);
+                    self.handleYourLine(words.trim(), true);
+                };
+                // Reply as soon as the phone is sure, or after a short silence
+                if (final) done(); else pause = setTimeout(done, 1100);
             };
             recog.onerror = function(event) {
                 if (event.error === 'not-allowed' || event.error === 'service-not-allowed') {
@@ -1070,8 +1160,21 @@ const StageMind = {
         },
 
         // ---------- the exchange ----------
-        async handleYourLine(text) {
+        async handleYourLine(text, fromMic) {
             if (!this.sessionActive) return;
+
+            // Paused halfway through a long line? Keep listening for the rest
+            if (this.scripted && fromMic && this.autoListen && !this.heard) {
+                const next = this.lines[this.cursor];
+                const need = next ? next.text.split(/\s+/).length : 0;
+                if (need > 10 && text.split(/\s+/).length < need * 0.4) {
+                    this.heard = text;
+                    const self = this;
+                    setTimeout(function() { self.startListening(); }, 100);
+                    return;
+                }
+            }
+            if (this.heard) { text = this.heard + ' ' + text; this.heard = ''; }
 
             // Cancel anything still being spoken, and ignore its finish events
             this.speechToken++;
@@ -1080,6 +1183,17 @@ const StageMind = {
 
             this.history.push({ speaker: 'you', text: text });
             this.renderTranscript();
+
+            if (this.scripted) {
+                const you = this.yourCharacter.toUpperCase();
+                if (this.cursor < this.lines.length && this.lines[this.cursor].name === you) this.cursor++;
+                if (this.cursor >= this.lines.length) {
+                    this.setStatus('End of scene. Tap End Rehearsal to log it.');
+                    return;
+                }
+                this.playPartnerLines();
+                return;
+            }
 
             if (this.partnerLines >= this.MAX_LINES) {
                 this.setStatus('That is a full rehearsal. Tap End Rehearsal to log it.');
@@ -1098,7 +1212,8 @@ const StageMind = {
                         return (t.speaker === 'you' ? self.yourCharacter : 'Partner') + ': ' + t.text;
                     }).join('\n');
                     const prompt =
-                        'You are an actor playing the OTHER character in a scene, opposite a human actor who is rehearsing.\n\n' +
+                        'You are an actor playing the OTHER character in a scene, opposite a human actor who is rehearsing.\n' +
+                        'Your speaking voice is ' + this.partnerGender + ', so play your character that way.\n\n' +
                         'Rules:\n' +
                         '- Reply with ONLY your character\'s next spoken line. No labels, no stage directions, no quotation marks.\n' +
                         '- One or two short sentences, under 30 words total.\n' +
@@ -1134,8 +1249,17 @@ const StageMind = {
             const utter = new SpeechSynthesisUtterance(text);
             const voice = this.selectedVoice();
             if (voice) { utter.voice = voice; utter.lang = voice.lang; }
-            utter.rate  = 1.02;
-            utter.pitch = 1;
+            utter.rate  = 1;
+            // Use a matching voice if the phone names one, otherwise adjust the pitch
+            const wanted = this.partnerGender, self0 = this;
+            const match = this.voices.find(function(v) { return self0.voiceGender(v) === wanted; });
+            if (voice && self0.voiceGender(voice) === wanted) {
+                utter.pitch = 1;
+            } else if (match) {
+                utter.voice = match; utter.lang = match.lang; utter.pitch = 1;
+            } else {
+                utter.pitch = wanted === 'male' ? 0.75 : 1.12;
+            }
 
             const self = this;
             utter.onstart = function() {
@@ -1146,6 +1270,10 @@ const StageMind = {
             const finish = function() {
                 if (token !== self.speechToken) return;
                 self.speaking = false;
+                if (self.scripted && self.cursor >= self.lines.length) {
+                    self.setStatus('End of scene. Tap End Rehearsal to log it.');
+                    return;
+                }
                 self.afterSpeech();
             };
             utter.onend = finish;
@@ -1159,7 +1287,7 @@ const StageMind = {
             if (this.autoListen && this.supportsVoiceInput()) {
                 this.silentRetries = 0;
                 const self = this;
-                setTimeout(function() { self.startListening(); }, 250);
+                setTimeout(function() { self.startListening(); }, 100);
             } else {
                 this.setStatus(this.supportsVoiceInput() ? 'Tap the mic to speak your line' : 'Type your line below');
             }
@@ -1594,128 +1722,4 @@ const StageMind = {
             document.getElementById('auth-close-btn').addEventListener('click', function() { self.closeModal(); });
             document.getElementById('auth-toggle-link').addEventListener('click', function(e) {
                 e.preventDefault();
-                self.mode = self.mode === 'signin' ? 'signup' : 'signin';
-                document.getElementById('auth-modal-title').innerText = self.mode === 'signin' ? 'Sign In' : 'Create Account';
-                document.getElementById('auth-submit-btn').innerText  = self.mode === 'signin' ? 'Sign In' : 'Sign Up';
-                document.getElementById('auth-toggle-text').innerText = self.mode === 'signin' ? 'Need an account?' : 'Already have one?';
-                e.target.innerText = self.mode === 'signin' ? 'Sign Up' : 'Sign In';
-            });
-            document.getElementById('auth-submit-btn').addEventListener('click', function() { self.submit(); });
-        },
-
-        openModal(e) {
-            if (e) e.preventDefault();
-            const modal = document.getElementById('auth-modal');
-            if (modal) modal.style.display = 'flex';
-        },
-
-        closeModal() {
-            const modal = document.getElementById('auth-modal');
-            if (modal) modal.style.display = 'none';
-            const err = document.getElementById('auth-error');
-            if (err) err.style.display = 'none';
-        },
-
-        async submit() {
-            if (!supabaseClient) {
-                alert('Supabase is not configured yet. Add your Project URL and Publishable key in script.js.');
-                return;
-            }
-            const email    = document.getElementById('auth-email').value.trim();
-            const password = document.getElementById('auth-password').value;
-            const errBox   = document.getElementById('auth-error');
-            errBox.style.display = 'none';
-
-            const action = this.mode === 'signin'
-                ? supabaseClient.auth.signInWithPassword({ email, password })
-                : supabaseClient.auth.signUp({ email, password });
-
-            const { error } = await action;
-            if (error) {
-                errBox.innerText = error.message;
-                errBox.style.display = 'block';
-                return;
-            }
-            await this.refreshSession();
-            this.closeModal();
-            location.reload();
-        },
-
-        async signOut(e) {
-            if (e) e.preventDefault();
-            if (supabaseClient) await supabaseClient.auth.signOut();
-            this.currentUser = null;
-            this.isPremium = false;
-            location.reload();
-        }
-    },
-
-    // ----------------------------------------------------------
-    // PAGE ROUTER
-    // ----------------------------------------------------------
-    router() {
-        const path = window.location.pathname;
-        if (path.includes('character-builder'))     this.characterBuilder.init();
-        if (path.includes('script-breakdown'))      this.scriptBreakdown.init();
-        if (path.includes('monologue-breakdown'))   this.monologueBreakdown.init();
-        if (path.includes('scene-study-assistant')) this.sceneStudy.init();
-        if (path.includes('free-scripts'))          this.freeLibrary.init('scripts');
-        if (path.includes('free-monologues'))       this.freeLibrary.init('monologues');
-        if (path.includes('track-progress'))        this.trackProgress.init();
-        if (path.includes('ai-scene-partner'))      this.scenePartner.init();
-        if (path.includes('monologue-mode'))        this.monologueMode.init();
-        if (path.includes('audition-analyze'))      this.auditionAnalyze.init();
-
-        // Accounts: runs alongside the tools. If Supabase is slow or paused, give up after 6 seconds.
-        const auth = this.auth;
-        if (auth.isPremiumPage()) auth.showGateChecking();
-        const timeout = new Promise(function(resolve) { setTimeout(resolve, 6000); });
-        Promise.race([auth.init(), timeout])
-            .catch(function(e) { console.error(e); })
-            .then(function() { auth.updateNavUI(); if (auth.isPremiumPage()) auth.resolveGate(); });
-    }
-};
-
-// ==========================================================================
-// MOBILE SIDEBAR TOGGLE
-// ==========================================================================
-function initMobileNav() {
-    const hamburger = document.createElement('button');
-    hamburger.className = 'hamburger';
-    hamburger.setAttribute('aria-label', 'Open navigation');
-    hamburger.innerHTML = '<span></span><span></span><span></span>';
-    document.body.appendChild(hamburger);
-
-    const overlay = document.createElement('div');
-    overlay.className = 'sidebar-overlay';
-    document.body.appendChild(overlay);
-
-    const sidebar = document.querySelector('.sidebar');
-
-    function openSidebar() {
-        sidebar.classList.add('open');
-        overlay.classList.add('open');
-        document.body.style.overflow = 'hidden';
-    }
-
-    function closeSidebar() {
-        sidebar.classList.remove('open');
-        overlay.classList.remove('open');
-        document.body.style.overflow = '';
-    }
-
-    hamburger.addEventListener('click', function() {
-        sidebar.classList.contains('open') ? closeSidebar() : openSidebar();
-    });
-
-    overlay.addEventListener('click', closeSidebar);
-
-    document.querySelectorAll('.nav-item').forEach(function(link) {
-        link.addEventListener('click', closeSidebar);
-    });
-}
-
-document.addEventListener('DOMContentLoaded', function() {
-    StageMind.router();
-    initMobileNav();
-});
+             
